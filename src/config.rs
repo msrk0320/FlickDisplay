@@ -9,6 +9,31 @@ use windows::Win32::System::Registry::{
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedMonitorLayout {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub pos_x: i32,
+    pub pos_y: i32,
+    /// Degrees: 0 (Landscape), 90 (Portrait), 180 (Landscape flipped), 270 (Portrait flipped)
+    #[serde(default)]
+    pub rotation: u32,
+    #[serde(default = "default_hz")]
+    pub refresh_hz: u32,
+    #[serde(default = "default_scale")]
+    pub scale_percent: u32,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+fn default_hz() -> u32 {
+    60
+}
+fn default_scale() -> u32 {
+    100
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Preset {
     pub label: String,
     pub note: String,
@@ -16,6 +41,9 @@ pub struct Preset {
     pub glyph: u32,
     /// Wildcard patterns matching monitor friendly names, e.g. ["BenQ*"] or ["*"]
     pub patterns: Vec<String>,
+    /// Optional exact saved arrangement (positions, orientation, resolution, Hz, DPI, primary).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout: Vec<SavedMonitorLayout>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,12 +90,14 @@ impl Default for AppConfig {
                     note: "main screen only".into(),
                     glyph: 0xE7F4,
                     patterns: vec!["PRIMARY".into()],
+                    layout: Vec::new(),
                 },
                 Preset {
                     label: "All".into(),
                     note: "all screens on".into(),
                     glyph: 0xE8A9,
                     patterns: vec!["*".into()],
+                    layout: Vec::new(),
                 },
             ],
             revert_timeout_secs: 15,
@@ -90,6 +120,8 @@ pub struct SavedMonitorState {
     pub height: u32,
     pub pos_x: i32,
     pub pos_y: i32,
+    #[serde(default)]
+    pub rotation: u32,
     pub primary: bool,
 }
 
@@ -100,12 +132,29 @@ pub fn app_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Portable-first data directory: saves next to flickdisplay.exe if writable,
+/// otherwise falls back to %APPDATA%\FlickDisplay (e.g. when placed in Program Files).
+pub fn data_dir() -> PathBuf {
+    let exe_dir = app_dir();
+    let probe = exe_dir.join(".flickdisplay_write_test");
+    if fs::write(&probe, b"").is_ok() {
+        let _ = fs::remove_file(&probe);
+        return exe_dir;
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let dir = PathBuf::from(appdata).join("FlickDisplay");
+        let _ = fs::create_dir_all(&dir);
+        return dir;
+    }
+    exe_dir
+}
+
 pub fn config_path() -> PathBuf {
-    app_dir().join("config.json")
+    data_dir().join("config.json")
 }
 
 pub fn share_file_path() -> PathBuf {
-    app_dir().join("share-restore.json")
+    data_dir().join("share-restore.json")
 }
 
 pub fn load_or_create_config() -> AppConfig {

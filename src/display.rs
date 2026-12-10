@@ -1,4 +1,4 @@
-use crate::config::{SavedMonitorState, SavedShareState};
+use crate::config::{SavedMonitorLayout, SavedMonitorState, SavedShareState};
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use windows::Win32::Devices::Display::{
@@ -7,9 +7,12 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
     DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
-    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-    DISPLAYCONFIG_TARGET_PREFERRED_MODE, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES,
-    SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_ROTATION, DISPLAYCONFIG_ROTATION_IDENTITY,
+    DISPLAYCONFIG_ROTATION_ROTATE180, DISPLAYCONFIG_ROTATION_ROTATE270,
+    DISPLAYCONFIG_ROTATION_ROTATE90, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_TARGET_PREFERRED_MODE, QDC_ALL_PATHS,
+    QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, LUID, POINTL, WPARAM};
@@ -59,6 +62,7 @@ pub struct MonitorInfo {
     pub native_height: u32,
     pub pos_x: i32,
     pub pos_y: i32,
+    pub rotation: u32,
     pub scale_percent: u32,
     pub refresh_hz: u32,
 }
@@ -68,6 +72,7 @@ pub struct WantMonitor {
     pub on: bool,
     pub res: Option<(u32, u32)>,
     pub hz: Option<u32>,
+    pub rotation: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,10 +80,38 @@ pub struct ChangePlan {
     pub enable: Vec<DisplayKey>,
     pub disable: Vec<DisplayKey>,
     pub resize: Vec<(DisplayKey, u32, u32)>,
+    pub rotate: Vec<(DisplayKey, u32)>,
     pub refresh: Vec<(String, u32, u32, u32)>, // (gdi_name, w, h, hz)
     pub new_primary: Option<DisplayKey>,
     pub changed: bool,
     pub valid: bool,
+}
+
+pub fn rotation_to_degrees(r: DISPLAYCONFIG_ROTATION) -> u32 {
+    match r {
+        DISPLAYCONFIG_ROTATION_ROTATE90 => 90,
+        DISPLAYCONFIG_ROTATION_ROTATE180 => 180,
+        DISPLAYCONFIG_ROTATION_ROTATE270 => 270,
+        _ => 0,
+    }
+}
+
+pub fn degrees_to_rotation(deg: u32) -> DISPLAYCONFIG_ROTATION {
+    match deg % 360 {
+        90 => DISPLAYCONFIG_ROTATION_ROTATE90,
+        180 => DISPLAYCONFIG_ROTATION_ROTATE180,
+        270 => DISPLAYCONFIG_ROTATION_ROTATE270,
+        _ => DISPLAYCONFIG_ROTATION_IDENTITY,
+    }
+}
+
+pub fn next_rotation(deg: u32) -> u32 {
+    match deg % 360 {
+        0 => 90,
+        90 => 180,
+        180 => 270,
+        _ => 0,
+    }
 }
 
 #[derive(Clone)]
@@ -185,6 +218,7 @@ pub fn plan_changes(
     let mut enable = Vec::new();
     let mut disable = Vec::new();
     let mut resize = Vec::new();
+    let mut rotate = Vec::new();
     let mut refresh = Vec::new();
     let mut staying: Vec<&MonitorInfo> = Vec::new();
 
@@ -205,6 +239,11 @@ pub fn plan_changes(
             if let Some((rw, rh)) = w.and_then(|x| x.res) {
                 if !m.active || m.width != rw || m.height != rh {
                     resize.push((m.key.clone(), rw, rh));
+                }
+            }
+            if let Some(rot) = w.and_then(|x| x.rotation) {
+                if m.active && (rot % 360) != (m.rotation % 360) {
+                    rotate.push((m.key.clone(), rot % 360));
                 }
             }
             if let Some(hz) = w.and_then(|x| x.hz) {
@@ -232,6 +271,7 @@ pub fn plan_changes(
     let changed = !enable.is_empty()
         || !disable.is_empty()
         || !resize.is_empty()
+        || !rotate.is_empty()
         || !refresh.is_empty()
         || new_primary.is_some();
 
@@ -239,6 +279,7 @@ pub fn plan_changes(
         enable,
         disable,
         resize,
+        rotate,
         refresh,
         new_primary,
         changed,
@@ -531,6 +572,7 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
         let mut primary = false;
         let mut scale_percent = 100;
         let mut refresh_hz = 60;
+        let rotation = rotation_to_degrees(p.targetInfo.rotation);
 
         if active {
             let src_idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
@@ -569,6 +611,7 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
             native_height,
             pos_x,
             pos_y,
+            rotation,
             scale_percent,
             refresh_hz,
         });
@@ -633,6 +676,7 @@ pub fn capture_saved_share_state() -> Result<SavedShareState, String> {
             height: m.height,
             pos_x: m.pos_x,
             pos_y: m.pos_y,
+            rotation: m.rotation,
             primary: m.primary,
         });
     }
@@ -660,6 +704,12 @@ pub fn apply_plan(plan: &ChangePlan) -> Result<(), String> {
     // 2. Apply resolutions
     if !plan.resize.is_empty() {
         set_resolutions(&plan.resize)?;
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+
+    // 2a. Apply orientations (rotation)
+    if !plan.rotate.is_empty() {
+        set_rotations(&plan.rotate)?;
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
 
@@ -814,6 +864,161 @@ pub fn set_resolutions(changes: &[(DisplayKey, u32, u32)]) -> Result<(), String>
     Ok(())
 }
 
+pub fn set_rotations(changes: &[(DisplayKey, u32)]) -> Result<(), String> {
+    let (mut active_paths, mut active_modes) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
+    for (key, target_deg) in changes {
+        if let Some(p) = active_paths.iter_mut().find(|p| {
+            p.targetInfo.adapterId.LowPart == key.adapter_low
+                && p.targetInfo.adapterId.HighPart == key.adapter_high
+                && p.targetInfo.id == key.target_id
+        }) {
+            let old_deg = rotation_to_degrees(p.targetInfo.rotation);
+            let old_portrait = old_deg == 90 || old_deg == 270;
+            let new_portrait = (*target_deg % 360) == 90 || (*target_deg % 360) == 270;
+            p.targetInfo.rotation = degrees_to_rotation(*target_deg);
+            if old_portrait != new_portrait {
+                let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+                if let Some(m) = active_modes.get_mut(idx) {
+                    if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                        let w = unsafe { m.Anonymous.sourceMode.width };
+                        let h = unsafe { m.Anonymous.sourceMode.height };
+                        m.Anonymous.sourceMode.width = h;
+                        m.Anonymous.sourceMode.height = w;
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        let err = SetDisplayConfig(
+            Some(&active_paths),
+            Some(&active_modes),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
+        );
+        if err != ERROR_SUCCESS.0 as i32 {
+            return Err(format!("Failed to set display orientation (error {err})"));
+        }
+    }
+    Ok(())
+}
+
+/// Applies exact saved positions (order/arrangement) and orientations for all active monitors.
+pub fn apply_positions_and_rotations(targets: &[(DisplayKey, i32, i32, u32, u32, u32)]) -> Result<(), String> {
+    let (mut active_paths, mut active_modes) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
+    for (key, pos_x, pos_y, width, height, deg) in targets {
+        if let Some(p) = active_paths.iter_mut().find(|p| {
+            p.targetInfo.adapterId.LowPart == key.adapter_low
+                && p.targetInfo.adapterId.HighPart == key.adapter_high
+                && p.targetInfo.id == key.target_id
+        }) {
+            p.targetInfo.rotation = degrees_to_rotation(*deg);
+            let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            if let Some(m) = active_modes.get_mut(idx) {
+                if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                    unsafe {
+                        m.Anonymous.sourceMode.position = POINTL { x: *pos_x, y: *pos_y };
+                        if *width > 0 && *height > 0 {
+                            m.Anonymous.sourceMode.width = *width;
+                            m.Anonymous.sourceMode.height = *height;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        let err = SetDisplayConfig(
+            Some(&active_paths),
+            Some(&active_modes),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
+        );
+        if err != ERROR_SUCCESS.0 as i32 {
+            return Err(format!("Failed to restore monitor positions & orientation (error {err})"));
+        }
+    }
+    Ok(())
+}
+
+/// Restores a full saved preset layout: active set, exact positions/order, orientation, resolution, Hz, DPI, primary.
+pub fn apply_saved_layout(layout: &[SavedMonitorLayout]) -> Result<(), String> {
+    let all = list_monitors()?;
+    let mut want: HashMap<DisplayKey, WantMonitor> = HashMap::new();
+    let mut wanted_primary: Option<DisplayKey> = None;
+
+    for m in &all {
+        if let Some(s) = layout.iter().find(|l| wildcard_match(&m.name, &l.name)) {
+            if s.primary {
+                wanted_primary = Some(m.key.clone());
+            }
+            want.insert(
+                m.key.clone(),
+                WantMonitor {
+                    on: true,
+                    res: Some((s.width, s.height)),
+                    hz: None,
+                    rotation: Some(s.rotation),
+                },
+            );
+        } else {
+            want.insert(
+                m.key.clone(),
+                WantMonitor {
+                    on: false,
+                    res: None,
+                    hz: None,
+                    rotation: None,
+                },
+            );
+        }
+    }
+
+    let plan = plan_changes(&all, &want, wanted_primary.as_ref());
+    if !plan.valid {
+        return Err("No connected monitors match this saved preset layout.".into());
+    }
+    // 1. Enable/disable monitors first safely
+    if !plan.enable.is_empty() {
+        enable_displays(&plan.enable)?;
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    }
+    if !plan.disable.is_empty() {
+        disable_displays(&plan.disable)?;
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+
+    // 2. Apply exact positions (order), resolution, and orientation atomically
+    let updated = list_monitors()?;
+    let mut pos_targets = Vec::new();
+    for m in updated.iter().filter(|m| m.active) {
+        if let Some(s) = layout.iter().find(|l| wildcard_match(&m.name, &l.name)) {
+            pos_targets.push((m.key.clone(), s.pos_x, s.pos_y, s.width, s.height, s.rotation));
+        }
+    }
+    if !pos_targets.is_empty() {
+        apply_positions_and_rotations(&pos_targets)?;
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+
+    // 3. Apply refresh rates & DPI scales
+    if let Ok(final_mons) = list_monitors() {
+        for m in final_mons.into_iter().filter(|m| m.active) {
+            if let Some(s) = layout.iter().find(|l| wildcard_match(&m.name, &l.name)) {
+                if s.refresh_hz > 0 && s.refresh_hz != m.refresh_hz && !m.gdi_name.is_empty() {
+                    let _ = set_refresh_rate(&m.gdi_name, m.width, m.height, s.refresh_hz);
+                }
+                if s.scale_percent >= 100 && s.scale_percent != m.scale_percent {
+                    let adapter = LUID {
+                        LowPart: m.key.adapter_low,
+                        HighPart: m.key.adapter_high,
+                    };
+                    let _ = set_dpi_scale(adapter, m.source_id, s.scale_percent);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn set_primary_display(primary_key: &DisplayKey) -> Result<(), String> {
     let (active_paths, mut active_modes) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
     let target_path = active_paths.iter().find(|p| {
@@ -878,6 +1083,7 @@ pub fn restore_saved_share_state(saved: &SavedShareState) -> Result<(), String> 
                     on: true,
                     res: Some((s.width, s.height)),
                     hz: None,
+                    rotation: Some(s.rotation),
                 },
             );
         } else {
@@ -887,6 +1093,7 @@ pub fn restore_saved_share_state(saved: &SavedShareState) -> Result<(), String> 
                     on: false,
                     res: None,
                     hz: None,
+                    rotation: None,
                 },
             );
         }
@@ -894,7 +1101,25 @@ pub fn restore_saved_share_state(saved: &SavedShareState) -> Result<(), String> 
 
     let plan = plan_changes(&all, &want, wanted_primary.as_ref());
     apply_plan(&plan)?;
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    std::thread::sleep(std::time::Duration::from_millis(400));
+
+    // Also restore exact monitor positions & orientations
+    if let Ok(updated) = list_monitors() {
+        let mut pos_targets = Vec::new();
+        for m in updated.iter().filter(|m| m.active) {
+            if let Some(s) = saved
+                .monitors
+                .iter()
+                .find(|s| s.name == m.name || s.target_id == m.key.target_id)
+            {
+                pos_targets.push((m.key.clone(), s.pos_x, s.pos_y, s.width, s.height, s.rotation));
+            }
+        }
+        if !pos_targets.is_empty() {
+            let _ = apply_positions_and_rotations(&pos_targets);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+    }
 
     if let Ok(updated) = list_monitors() {
         for m in updated.into_iter().filter(|m| m.active) {
@@ -932,6 +1157,7 @@ mod tests {
             native_height: h,
             pos_x: if primary { 0 } else { 3840 },
             pos_y: 0,
+            rotation: 0,
             scale_percent: 150,
             refresh_hz: 60,
         }
@@ -962,13 +1188,18 @@ mod tests {
 
         // No change
         let mut want = HashMap::new();
-        want.insert(m1.key.clone(), WantMonitor { on: true, res: Some((3840, 2160)), hz: Some(60) });
-        want.insert(m2.key.clone(), WantMonitor { on: false, res: Some((1920, 1080)), hz: None });
+        want.insert(m1.key.clone(), WantMonitor { on: true, res: Some((3840, 2160)), hz: Some(60), rotation: Some(0) });
+        want.insert(m2.key.clone(), WantMonitor { on: false, res: Some((1920, 1080)), hz: None, rotation: None });
         assert!(!plan_changes(&screens, &want, None).changed);
 
+        // Rotate m1 -> 90 degrees detected
+        want.insert(m1.key.clone(), WantMonitor { on: true, res: Some((3840, 2160)), hz: Some(60), rotation: Some(90) });
+        let pr = plan_changes(&screens, &want, None);
+        assert!(pr.changed && pr.rotate == vec![(m1.key.clone(), 90)]);
+
         // Swap: turn m1 off, m2 on -> m2 becomes primary
-        want.insert(m1.key.clone(), WantMonitor { on: false, res: None, hz: None });
-        want.insert(m2.key.clone(), WantMonitor { on: true, res: Some((1920, 1080)), hz: None });
+        want.insert(m1.key.clone(), WantMonitor { on: false, res: None, hz: None, rotation: None });
+        want.insert(m2.key.clone(), WantMonitor { on: true, res: Some((1920, 1080)), hz: None, rotation: None });
         let p = plan_changes(&screens, &want, None);
         assert!(p.valid);
         assert_eq!(p.enable, vec![m2.key.clone()]);
@@ -976,7 +1207,7 @@ mod tests {
         assert_eq!(p.new_primary, Some(m2.key.clone()));
 
         // All off -> invalid!
-        want.insert(m2.key.clone(), WantMonitor { on: false, res: None, hz: None });
+        want.insert(m2.key.clone(), WantMonitor { on: false, res: None, hz: None, rotation: None });
         assert!(!plan_changes(&screens, &want, None).valid);
     }
 

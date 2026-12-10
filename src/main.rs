@@ -7,14 +7,15 @@ mod panel;
 mod pie;
 
 use config::{
-    config_path, hotkey_display_label, is_autostart_enabled, load_or_create_config,
+    config_path, data_dir, hotkey_display_label, is_autostart_enabled, load_or_create_config,
     load_share_state, parse_hotkey_mods, parse_hotkey_vk, save_config, save_share_state,
-    set_autostart, share_file_path, AppConfig, Preset,
+    set_autostart, share_file_path, AppConfig, Preset, SavedMonitorLayout,
 };
 use display::{
-    apply_plan, capture_raw_snapshot, capture_saved_share_state, is_preset_active, list_monitors,
-    monitor_matches_patterns, plan_changes, restore_raw_snapshot, restore_saved_share_state,
-    set_dpi_scale, set_resolutions, sleep_monitors, wildcard_match, WantMonitor,
+    apply_plan, apply_saved_layout, capture_raw_snapshot, capture_saved_share_state,
+    is_preset_active, list_monitors, monitor_matches_patterns, plan_changes, restore_raw_snapshot,
+    restore_saved_share_state, set_dpi_scale, set_resolutions, sleep_monitors, wildcard_match,
+    WantMonitor,
 };
 use keep_dialog::show_keep_dialog;
 use panel::{close_panel, show_panel, PanelAction};
@@ -44,11 +45,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, HICON, HWND_MESSAGE, ICONINFO, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
-    MB_YESNO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
-    WS_OVERLAPPED,
+    LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
+    TranslateMessage, HICON, HWND_MESSAGE, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_HOTKEY, WM_LBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -61,6 +62,7 @@ const CMD_AUTOSTART: usize = 1004;
 const CMD_OPEN_CONFIG: usize = 1005;
 const CMD_RELOAD_CONFIG: usize = 1006;
 const CMD_SLEEP_DISPLAYS: usize = 1008;
+const CMD_OPEN_DATA_DIR: usize = 1009;
 const CMD_EXIT: usize = 1007;
 
 struct AppState {
@@ -93,8 +95,27 @@ fn confirm_msg(text: &str) -> bool {
     }
 }
 
-/// Creates a crisp 32x32 monitor tray icon (blue accent normal, amber accent when Share Mode is active).
+/// Loads the embedded liquid-glass app icon (resource ID 1) for normal mode,
+/// or generates a high-visibility warm-amber Share Mode icon when Share Mode is active.
 fn create_tray_icon(sharing: bool) -> HICON {
+    if !sharing {
+        unsafe {
+            if let Ok(hinst) = GetModuleHandleW(None) {
+                if let Ok(h) = LoadImageW(
+                    Some(hinst.into()),
+                    PCWSTR(1 as *const u16),
+                    IMAGE_ICON,
+                    32,
+                    32,
+                    LR_DEFAULTCOLOR,
+                ) {
+                    if !h.is_invalid() {
+                        return HICON(h.0);
+                    }
+                }
+            }
+        }
+    }
     let w = 32i32;
     let h = 32i32;
     unsafe {
@@ -310,6 +331,7 @@ fn toggle_share_mode() {
                     on: true,
                     res: Some((share_cfg.width, share_cfg.height)),
                     hz: None,
+                    rotation: None,
                 },
             );
             let plan = plan_changes(&monitors, &want, None);
@@ -341,14 +363,26 @@ fn save_current_layout_as_preset() {
     let Ok(monitors) = list_monitors() else {
         return;
     };
-    let active_names: Vec<String> = monitors
-        .iter()
-        .filter(|m| m.active)
-        .map(|m| m.name.clone())
-        .collect();
-    if active_names.is_empty() {
+    let active: Vec<_> = monitors.into_iter().filter(|m| m.active).collect();
+    if active.is_empty() {
         return;
     }
+    let active_names: Vec<String> = active.iter().map(|m| m.name.clone()).collect();
+    let layout: Vec<SavedMonitorLayout> = active
+        .iter()
+        .map(|m| SavedMonitorLayout {
+            name: m.name.clone(),
+            width: m.width,
+            height: m.height,
+            pos_x: m.pos_x,
+            pos_y: m.pos_y,
+            rotation: m.rotation,
+            refresh_hz: m.refresh_hz,
+            scale_percent: m.scale_percent,
+            primary: m.primary,
+        })
+        .collect();
+
     APP.with(|cell| {
         let mut b = cell.borrow_mut();
         if let Some(st) = b.as_mut() {
@@ -367,11 +401,18 @@ fn save_current_layout_as_preset() {
                 note: note.clone(),
                 glyph: 0xE7F4,
                 patterns: active_names,
+                layout,
             });
             if let Err(e) = save_config(&st.cfg) {
                 show_msg(&e, true);
             } else {
-                show_msg(&format!("Saved '{label}' ({note}) to your Pie Menu!\nYou can rename it anytime in config.json."), false);
+                show_msg(
+                    &format!(
+                        "Saved '{label}' ({note}) with exact monitor order, positions, orientation, Hz & DPI!\n\nSaved to:\n{}",
+                        config_path().display()
+                    ),
+                    false,
+                );
             }
         }
     });
@@ -476,6 +517,11 @@ fn handle_pie_action(action: PieAction) {
         PieAction::ApplyPreset(idx) => {
             let preset = APP.with(|c| c.borrow().as_ref().and_then(|s| s.cfg.presets.get(idx).cloned()));
             let Some(preset) = preset else { return };
+            if !preset.layout.is_empty() {
+                let layout = preset.layout.clone();
+                let _ = invoke_display_change(|| apply_saved_layout(&layout));
+                return;
+            }
             let Ok(monitors) = list_monitors() else { return };
             let mut want = HashMap::new();
             for m in &monitors {
@@ -485,7 +531,7 @@ fn handle_pie_action(action: PieAction) {
                 } else {
                     None
                 };
-                want.insert(m.key.clone(), WantMonitor { on, res, hz: None });
+                want.insert(m.key.clone(), WantMonitor { on, res, hz: None, rotation: None });
             }
             let plan = plan_changes(&monitors, &want, None);
             if !plan.valid {
@@ -507,7 +553,7 @@ fn handle_pie_action(action: PieAction) {
             let Ok(monitors) = list_monitors() else { return };
             let mut want = HashMap::new();
             for m in &monitors {
-                want.insert(m.key.clone(), WantMonitor { on: m.active, res: None, hz: None });
+                want.insert(m.key.clone(), WantMonitor { on: m.active, res: None, hz: None, rotation: None });
             }
             let plan = plan_changes(&monitors, &want, Some(&key));
             if plan.changed {
@@ -594,6 +640,7 @@ fn show_tray_context_menu(hwnd: HWND) {
             w!("Start with Windows"),
         );
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, w!("Edit config.json"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_DATA_DIR, w!("Open Data Folder"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD_CONFIG, w!("Reload Config"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit"));
@@ -641,6 +688,10 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 CMD_OPEN_CONFIG => {
                     let p = to_wide(&config_path().display().to_string());
+                    let _ = ShellExecuteW(None, w!("open"), PCWSTR(p.as_ptr()), None, None, SW_SHOWNORMAL);
+                }
+                CMD_OPEN_DATA_DIR => {
+                    let p = to_wide(&data_dir().display().to_string());
                     let _ = ShellExecuteW(None, w!("open"), PCWSTR(p.as_ptr()), None, None, SW_SHOWNORMAL);
                 }
                 CMD_RELOAD_CONFIG => {

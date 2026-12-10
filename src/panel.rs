@@ -1,5 +1,6 @@
 use crate::display::{
-    plan_changes, res_choices, supported_refresh_rates, DisplayKey, MonitorInfo, WantMonitor,
+    next_rotation, plan_changes, res_choices, supported_refresh_rates, DisplayKey, MonitorInfo,
+    WantMonitor,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -49,6 +50,7 @@ pub enum PanelAction {
 enum HitTarget {
     ToggleSwitch(DisplayKey),
     MakePrimary(DisplayKey),
+    RotateBtn(DisplayKey),
     ResChip(DisplayKey, u32, u32),
     HzChip(DisplayKey, u32),
     ApplyBtn,
@@ -142,6 +144,7 @@ pub fn show_panel(
                 on: m.active,
                 res: Some((m.width, m.height)),
                 hz: if m.active { Some(m.refresh_hz) } else { None },
+                rotation: if m.active { Some(m.rotation) } else { None },
             },
         );
     }
@@ -388,8 +391,24 @@ fn render_panel() {
                 let st_w: Vec<u16> = status_str.encode_utf16().collect();
                 rt.DrawText(&st_w, &sub_fmt, &D2D_RECT_F { left: 18.0 * s, top: y + 30.0 * s, right: 215.0 * s, bottom: y + 48.0 * s }, &muted, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL);
 
-                // Make Main button (when on)
+                // Rotate (0°/90°/180°/270°) + Make Main buttons (when on)
                 if is_on {
+                    let cur_rot = w_mon.and_then(|x| x.rotation).unwrap_or(m.rotation);
+                    let rot_r = D2D_RECT_F {
+                        left: (PANEL_W - 196.0) * s,
+                        top: y + 14.0 * s,
+                        right: (PANEL_W - 154.0) * s,
+                        bottom: y + 38.0 * s,
+                    };
+                    let r_idx = st.hits.len();
+                    st.hits.push(HitZone { rect: rot_r, target: HitTarget::RotateBtn(m.key.clone()) });
+                    let rot_changed = cur_rot != m.rotation;
+                    let r_fill = if rot_changed { &accent } else if st.hover_idx == Some(r_idx) { &chip_hover } else { &chip_bg };
+                    let r_fg = if rot_changed { &dark } else { &white };
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rot_r, radiusX: 6.0 * s, radiusY: 6.0 * s }, r_fill);
+                    let rt_txt: Vec<u16> = format!("{cur_rot}°").encode_utf16().collect();
+                    rt.DrawText(&rt_txt, &chip_fmt, &rot_r, r_fg, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL);
+
                     let main_r = D2D_RECT_F {
                         left: (PANEL_W - 148.0) * s,
                         top: y + 14.0 * s,
@@ -612,6 +631,13 @@ unsafe extern "system" fn panel_wnd_proc(
                         HitTarget::MakePrimary(key) => {
                             st.want_primary = Some(key);
                             need_rerender = true;
+                        }
+                        HitTarget::RotateBtn(key) => {
+                            if let Some(w) = st.want.get_mut(&key) {
+                                let cur = w.rotation.unwrap_or(0);
+                                w.rotation = Some(next_rotation(cur));
+                                need_rerender = true;
+                            }
                         }
                         HitTarget::ResChip(key, rw, rh) => {
                             if let Some(w) = st.want.get_mut(&key) {

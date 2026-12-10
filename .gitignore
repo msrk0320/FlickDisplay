@@ -1,4 +1,5 @@
 /target/
+/video/
 config.json
 share-restore.json
 *.log

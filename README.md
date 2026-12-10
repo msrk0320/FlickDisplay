@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" width="112" alt="FlickDisplay Icon" />
+</p>
+
 # FlickDisplay
 
 > **Twinkle Tray meets Blender's Pie Menu — for Windows 11 multi-monitor control and 1-click Share Mode.**
@@ -18,8 +22,8 @@ A tiny, **zero-dependency** native Rust + Win32 + Direct2D system tray utility t
   - Adaptive dark/light frosted backdrop blur rendered with Direct2D + DirectWrite.
 - **Custom Frosted-Dark Tray Flyout**
   - Toggle any combination of connected displays on or off.
-  - Instant **resolution chips** (16:9 & ultrawide-aware), **dynamic refresh rate (`Hz`) chips**, and **★ Main** primary selector.
-  - **+ Save Preset** (auto-names your active monitor layout and adds it to the pie menu) and **Sleep Displays** (1-click monitor power-off).
+  - Instant **resolution chips** (16:9 & ultrawide-aware), **dynamic refresh rate (`Hz`) chips**, **orientation toggle (`0° / 90° / 180° / 270°`)**, and **★ Main** primary selector.
+  - **+ Save Preset** (saves exact monitor **order/positions**, **orientation**, resolution, Hz, DPI scaling, and primary display to the pie menu) and **Sleep Displays** (1-click monitor power-off).
 - **Unbreakable Safety Guarantees**
   - Never allows disabling all displays.
   - Always enables newly selected monitors *before* disabling old ones.
@@ -33,13 +37,15 @@ A tiny, **zero-dependency** native Rust + Win32 + Direct2D system tray utility t
 3. Press **`Ctrl+Alt+D`** for the radial pie menu, or **left-click** the tray icon for the full flyout.
 4. Right-click the tray icon for **Start with Windows**, **Edit config.json**, and **Reload Config**.
 
-## Configuration (`config.json`)
+## Configuration & Where Data Is Saved (`config.json`)
 
-Created automatically next to `flickdisplay.exe` on first run (see [`config.example.json`](config.example.json)):
+FlickDisplay is **portable-first**: it saves `config.json` and `share-restore.json` right next to `flickdisplay.exe` if that folder is writable, and automatically falls back to `%APPDATA%\FlickDisplay\` if run from a read-only folder (like `Program Files`). You can jump straight to it anytime via **Tray Right-Click → Open Data Folder**.
+
+See [`config.example.json`](config.example.json):
 
 - `hotkey`: Customize `modifiers` (`"ctrl"`, `"alt"`, `"shift"`, `"win"`) and `key` (e.g. `"D"`).
 - `share`: Set `target_pattern` (`"PRIMARY"` or a wildcard like `"BenQ*"`), `width`, `height`, and `scale_percent`.
-- `presets`: Add or rename pie slices using monitor name wildcards (e.g. `["BenQ*", "Kamvas*"]` or `["*"]`). You can also save presets directly from the tray panel.
+- `presets`: Add or rename pie slices using monitor name wildcards, or click **+ Save Preset** in the flyout to store each active monitor's exact `pos_x`/`pos_y` arrangement, `rotation` (`0/90/180/270`), resolution, `refresh_hz`, `scale_percent`, and `primary` flag.
 
 ## Build from Source
 
