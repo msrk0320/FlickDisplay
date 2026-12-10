@@ -1,0 +1,27 @@
+{
+  "hotkey": {
+    "modifiers": ["ctrl", "alt"],
+    "key": "D"
+  },
+  "share": {
+    "target_pattern": "PRIMARY",
+    "width": 1920,
+    "height": 1080,
+    "scale_percent": 100
+  },
+  "presets": [
+    {
+      "label": "Work",
+      "note": "Primary monitor only",
+      "glyph": 59380,
+      "patterns": ["PRIMARY"]
+    },
+    {
+      "label": "All",
+      "note": "All connected screens",
+      "glyph": 59561,
+      "patterns": ["*"]
+    }
+  ],
+  "revert_timeout_secs": 15
+}
