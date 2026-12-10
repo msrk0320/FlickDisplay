@@ -1,9 +1,10 @@
 use crate::display::{
-    next_rotation, plan_changes, res_choices, supported_refresh_rates, DisplayKey, MonitorInfo,
-    WantMonitor,
+    next_rotation, plan_changes, res_choices, snap_monitor_rects, supported_refresh_rates,
+    DisplayKey, MonitorInfo, WantMonitor,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -16,9 +17,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -28,11 +30,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetForegroundWindow,
-    ShowWindow, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, SW_SHOW, ULW_ALPHA, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCDESTROY, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, SW_SHOW, ULW_ALPHA, WM_ACTIVATE,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 #[derive(Debug, Clone)]
@@ -48,6 +51,7 @@ pub enum PanelAction {
 
 #[derive(Debug, Clone)]
 enum HitTarget {
+    CanvasMonitor(DisplayKey),
     ToggleSwitch(DisplayKey),
     MakePrimary(DisplayKey),
     RotateBtn(DisplayKey),
@@ -66,12 +70,23 @@ struct HitZone {
 }
 
 const PANEL_W: f32 = 380.0;
+const CANVAS_H: f32 = 122.0;
+
+struct DragState {
+    key: DisplayKey,
+    start_mouse_x: f32,
+    start_mouse_y: f32,
+    orig_pos_x: i32,
+    orig_pos_y: i32,
+    scale_px_per_virt: f32,
+}
 
 struct PanelState {
     hwnd: HWND,
     monitors: Vec<MonitorInfo>,
     want: HashMap<DisplayKey, WantMonitor>,
     want_primary: Option<DisplayKey>,
+    hz_cache: HashMap<(DisplayKey, u32, u32), Vec<u32>>,
     hotkey_label: String,
     sharing: bool,
     share_label: String,
@@ -82,8 +97,16 @@ struct PanelState {
     s: f32,
     hits: Vec<HitZone>,
     hover_idx: Option<usize>,
+    canvas_scale: f32,
+    drag: Option<DragState>,
+    last_drag_draw: Instant,
     d2d: ID2D1Factory,
-    dwrite: IDWriteFactory,
+    title_fmt: IDWriteTextFormat,
+    name_fmt: IDWriteTextFormat,
+    sub_fmt: IDWriteTextFormat,
+    chip_fmt: IDWriteTextFormat,
+    btn_fmt: IDWriteTextFormat,
+    box_fmt: IDWriteTextFormat,
     on_action: Box<dyn FnMut(PanelAction)>,
 }
 
@@ -104,8 +127,30 @@ pub fn close_panel() {
     });
 }
 
-fn calc_panel_height_dip(monitors: &[MonitorInfo], want: &HashMap<DisplayKey, WantMonitor>) -> f32 {
-    let mut h = 58.0; // header
+fn cached_hz<'a>(
+    hz_cache: &'a mut HashMap<(DisplayKey, u32, u32), Vec<u32>>,
+    m: &MonitorInfo,
+    w: u32,
+    h: u32,
+) -> &'a [u32] {
+    hz_cache
+        .entry((m.key.clone(), w, h))
+        .or_insert_with(|| {
+            if m.active {
+                supported_refresh_rates(&m.gdi_name, w, h)
+            } else {
+                Vec::new()
+            }
+        })
+        .as_slice()
+}
+
+fn calc_panel_height_dip(
+    monitors: &[MonitorInfo],
+    want: &HashMap<DisplayKey, WantMonitor>,
+    hz_cache: &mut HashMap<(DisplayKey, u32, u32), Vec<u32>>,
+) -> f32 {
+    let mut h = 58.0 + CANVAS_H + 12.0; // header + drag-to-arrange mini-canvas
     for m in monitors {
         let on = want.get(&m.key).map(|w| w.on).unwrap_or(m.active);
         if on {
@@ -113,7 +158,7 @@ fn calc_panel_height_dip(monitors: &[MonitorInfo], want: &HashMap<DisplayKey, Wa
                 .get(&m.key)
                 .and_then(|w| w.res)
                 .unwrap_or((m.width, m.height));
-            let has_hz = m.active && supported_refresh_rates(&m.gdi_name, rw, rh).len() > 1;
+            let has_hz = cached_hz(hz_cache, m, rw, rh).len() > 1;
             h += if has_hz { 126.0 } else { 96.0 };
         } else {
             h += 58.0;
@@ -145,6 +190,7 @@ pub fn show_panel(
                 res: Some((m.width, m.height)),
                 hz: if m.active { Some(m.refresh_hz) } else { None },
                 rotation: if m.active { Some(m.rotation) } else { None },
+                pos: if m.active { Some((m.pos_x, m.pos_y)) } else { None },
             },
         );
     }
@@ -178,7 +224,8 @@ pub fn show_panel(
         let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
         let s = (dpi_x as f32 / 96.0).max(1.0);
 
-        let h_dip = calc_panel_height_dip(&monitors, &want);
+        let mut hz_cache = HashMap::new();
+        let h_dip = calc_panel_height_dip(&monitors, &want, &mut hz_cache);
         let w_px = (PANEL_W * s).round() as i32;
         let h_px = (h_dip * s).round() as i32;
         let margin = (12.0 * s).round() as i32;
@@ -189,6 +236,20 @@ pub fn show_panel(
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).map_err(|e| e.to_string())?;
         let dwrite: IDWriteFactory =
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| e.to_string())?;
+
+        let title_fmt = dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.0 * s, w!("en-us")).map_err(|e| e.to_string())?;
+        let name_fmt = dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.5 * s, w!("en-us")).map_err(|e| e.to_string())?;
+        let _ = name_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let sub_fmt = dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5 * s, w!("en-us")).map_err(|e| e.to_string())?;
+        let chip_fmt = dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5 * s, w!("en-us")).map_err(|e| e.to_string())?;
+        let _ = chip_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = chip_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let btn_fmt = dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0 * s, w!("en-us")).map_err(|e| e.to_string())?;
+        let _ = btn_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = btn_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let box_fmt = dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0 * s, w!("en-us")).map_err(|e| e.to_string())?;
+        let _ = box_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = box_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -212,6 +273,7 @@ pub fn show_panel(
                 monitors,
                 want,
                 want_primary,
+                hz_cache,
                 hotkey_label,
                 sharing,
                 share_label,
@@ -222,8 +284,16 @@ pub fn show_panel(
                 s,
                 hits: Vec::new(),
                 hover_idx: None,
+                canvas_scale: 0.03,
+                drag: None,
+                last_drag_draw: Instant::now(),
                 d2d,
-                dwrite,
+                title_fmt,
+                name_fmt,
+                sub_fmt,
+                chip_fmt,
+                btn_fmt,
+                box_fmt,
                 on_action,
             });
         });
@@ -256,7 +326,7 @@ fn render_panel() {
         };
 
         let s = st.s;
-        let h_dip = calc_panel_height_dip(&st.monitors, &st.want);
+        let h_dip = calc_panel_height_dip(&st.monitors, &st.want, &mut st.hz_cache);
         let new_h_px = (h_dip * s).round() as i32;
         if new_h_px != st.h_px {
             // Anchor bottom edge above taskbar
@@ -320,16 +390,12 @@ fn render_panel() {
                 return;
             }
 
-            let title_fmt = st.dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.0 * s, w!("en-us")).unwrap();
-            let name_fmt = st.dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.5 * s, w!("en-us")).unwrap();
-            let _ = name_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let sub_fmt = st.dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5 * s, w!("en-us")).unwrap();
-            let chip_fmt = st.dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5 * s, w!("en-us")).unwrap();
-            let _ = chip_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = chip_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let btn_fmt = st.dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0 * s, w!("en-us")).unwrap();
-            let _ = btn_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = btn_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let title_fmt = st.title_fmt.clone();
+            let name_fmt = st.name_fmt.clone();
+            let sub_fmt = st.sub_fmt.clone();
+            let chip_fmt = st.chip_fmt.clone();
+            let btn_fmt = st.btn_fmt.clone();
+            let box_fmt = st.box_fmt.clone();
 
             rt.BeginDraw();
             rt.Clear(Some(&c(0, 0, 0, 0.0)));
@@ -369,7 +435,107 @@ fn render_panel() {
             rt.DrawText(&hk_w, &chip_fmt, &pill_r, &muted, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL);
 
             let mut y = 54.0 * s;
-            for m in &st.monitors {
+
+            // ---- Interactive Drag-to-Rearrange Mini-Canvas ----
+            let canvas_r = D2D_RECT_F {
+                left: 18.0 * s,
+                top: y,
+                right: (PANEL_W - 18.0) * s,
+                bottom: y + CANVAS_H * s,
+            };
+            let canvas_bg = rt.CreateSolidColorBrush(&c(20, 22, 27, 1.0), None).unwrap();
+            let canvas_rr = D2D1_ROUNDED_RECT { rect: canvas_r, radiusX: 10.0 * s, radiusY: 10.0 * s };
+            rt.FillRoundedRectangle(&canvas_rr, &canvas_bg);
+            rt.DrawRoundedRectangle(&canvas_rr, &div_brush, 1.0 * s, None);
+
+            // Compute active monitor boxes in virtual desktop space
+            let mut active_boxes: Vec<(usize, DisplayKey, i32, i32, i32, i32, bool)> = Vec::new();
+            for (idx, m) in st.monitors.iter().enumerate() {
+                let w_mon = st.want.get(&m.key);
+                let is_on = w_mon.map(|x| x.on).unwrap_or(m.active);
+                if !is_on {
+                    continue;
+                }
+                let (rw, rh) = w_mon.and_then(|x| x.res).unwrap_or((m.width, m.height));
+                let rot = w_mon.and_then(|x| x.rotation).unwrap_or(m.rotation);
+                let portrait = (rot % 360) == 90 || (rot % 360) == 270;
+                let (bw, bh) = if portrait {
+                    (rw.min(rh) as i32, rw.max(rh) as i32)
+                } else {
+                    (rw.max(rh) as i32, rw.min(rh) as i32)
+                };
+                let (px, py) = w_mon.and_then(|x| x.pos).unwrap_or((m.pos_x, m.pos_y));
+                let is_main = effective_primary.as_ref() == Some(&m.key);
+                active_boxes.push((idx + 1, m.key.clone(), px, py, bw.max(640), bh.max(480), is_main));
+            }
+
+            if !active_boxes.is_empty() {
+                let min_x = active_boxes.iter().map(|b| b.2).min().unwrap_or(0) as f32;
+                let min_y = active_boxes.iter().map(|b| b.3).min().unwrap_or(0) as f32;
+                let max_x = active_boxes.iter().map(|b| b.2 + b.4).max().unwrap_or(1920) as f32;
+                let max_y = active_boxes.iter().map(|b| b.3 + b.5).max().unwrap_or(1080) as f32;
+                let span_w = (max_x - min_x).max(1920.0);
+                let span_h = (max_y - min_y).max(1080.0);
+
+                let pad = 14.0 * s;
+                let avail_w = (canvas_r.right - canvas_r.left) - pad * 2.0;
+                let avail_h = (canvas_r.bottom - canvas_r.top) - pad * 2.0 - 12.0 * s;
+                let sc = (avail_w / span_w).min(avail_h / span_h);
+                st.canvas_scale = sc;
+
+                let draw_w = span_w * sc;
+                let draw_h = span_h * sc;
+                let ox = canvas_r.left + pad + (avail_w - draw_w) / 2.0;
+                let oy = canvas_r.top + pad + (avail_h - draw_h) / 2.0;
+
+                // Draw non-dragged monitors first, then dragged monitor on top
+                let dragged_key = st.drag.as_ref().map(|d| d.key.clone());
+                let mut ordered = active_boxes.clone();
+                ordered.sort_by_key(|b| dragged_key.as_ref() == Some(&b.1));
+
+                for (num, key, bx, by, bw, bh, is_main) in ordered {
+                    let r = D2D_RECT_F {
+                        left: ox + (bx as f32 - min_x) * sc + 1.0 * s,
+                        top: oy + (by as f32 - min_y) * sc + 1.0 * s,
+                        right: ox + ((bx + bw) as f32 - min_x) * sc - 1.0 * s,
+                        bottom: oy + ((by + bh) as f32 - min_y) * sc - 1.0 * s,
+                    };
+                    let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 5.0 * s, radiusY: 5.0 * s };
+                    let is_drag = dragged_key.as_ref() == Some(&key);
+                    let h_idx = st.hits.len();
+                    st.hits.push(HitZone { rect: r, target: HitTarget::CanvasMonitor(key) });
+
+                    let fill = if is_main {
+                        &accent
+                    } else if is_drag || st.hover_idx == Some(h_idx) {
+                        &chip_hover
+                    } else {
+                        &chip_bg
+                    };
+                    let fg = if is_main { &dark } else { &white };
+                    rt.FillRoundedRectangle(&rr, fill);
+                    let stroke = if is_drag { &white } else { &border };
+                    rt.DrawRoundedRectangle(&rr, stroke, if is_drag { 1.6 * s } else { 0.8 * s }, None);
+
+                    let num_w: Vec<u16> = format!("{num}").encode_utf16().collect();
+                    rt.DrawText(&num_w, &box_fmt, &r, fg, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL);
+                }
+
+                if active_boxes.len() >= 2 {
+                    let hint: Vec<u16> = "Drag screens to rearrange · click Apply to save".encode_utf16().collect();
+                    let hint_r = D2D_RECT_F {
+                        left: canvas_r.left,
+                        top: canvas_r.bottom - 18.0 * s,
+                        right: canvas_r.right,
+                        bottom: canvas_r.bottom - 2.0 * s,
+                    };
+                    rt.DrawText(&hint, &chip_fmt, &hint_r, &muted, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL);
+                }
+            }
+
+            y += (CANVAS_H + 12.0) * s;
+
+            for (m_idx, m) in st.monitors.iter().enumerate() {
                 let w_mon = st.want.get(&m.key);
                 let is_on = w_mon.map(|x| x.on).unwrap_or(m.active);
                 let cur_res = w_mon.and_then(|x| x.res).unwrap_or((m.width, m.height));
@@ -378,7 +544,7 @@ fn render_panel() {
                 // Divider line
                 rt.DrawLine(D2D_POINT_2F { X: 18.0 * s, Y: y }, D2D_POINT_2F { X: (PANEL_W - 18.0) * s, Y: y }, &div_brush, 1.0 * s, None);
 
-                let name_w: Vec<u16> = m.name.encode_utf16().collect();
+                let name_w: Vec<u16> = format!("{} · {}", m_idx + 1, m.name).encode_utf16().collect();
                 rt.DrawText(&name_w, &name_fmt, &D2D_RECT_F { left: 18.0 * s, top: y + 10.0 * s, right: 215.0 * s, bottom: y + 30.0 * s }, &white, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL);
 
                 let status_str = if !is_on {
@@ -458,11 +624,7 @@ fn render_panel() {
                         rt.DrawText(&lbl, &chip_fmt, &chip_r, fg, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL);
                         cx += 116.0 * s;
                     }
-                    let rates = if m.active {
-                        supported_refresh_rates(&m.gdi_name, cur_res.0, cur_res.1)
-                    } else {
-                        Vec::new()
-                    };
+                    let rates = cached_hz(&mut st.hz_cache, m, cur_res.0, cur_res.1).to_vec();
                     if rates.len() > 1 {
                         let cur_hz = w_mon.and_then(|x| x.hz).unwrap_or(m.refresh_hz);
                         let mut hx = 18.0 * s;
@@ -584,6 +746,45 @@ unsafe extern "system" fn panel_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let started_drag = ACTIVE_PANEL.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(st) = borrow.as_mut() else {
+                    return false;
+                };
+                // Check topmost canvas monitor hit (reverse order so drawn-on-top wins)
+                let hit = st.hits.iter().rev().find(|z| hit_rect(z.rect, x, y));
+                if let Some(HitZone { target: HitTarget::CanvasMonitor(key), .. }) = hit {
+                    let key = key.clone();
+                    let active_count = st.monitors.iter().filter(|m| st.want.get(&m.key).map(|w| w.on).unwrap_or(m.active)).count();
+                    if active_count >= 2 {
+                        let (ox, oy) = st
+                            .want
+                            .get(&key)
+                            .and_then(|w| w.pos)
+                            .or_else(|| st.monitors.iter().find(|m| m.key == key).map(|m| (m.pos_x, m.pos_y)))
+                            .unwrap_or((0, 0));
+                        st.drag = Some(DragState {
+                            key,
+                            start_mouse_x: x,
+                            start_mouse_y: y,
+                            orig_pos_x: ox,
+                            orig_pos_y: oy,
+                            scale_px_per_virt: st.canvas_scale.max(0.005),
+                        });
+                        return true;
+                    }
+                }
+                false
+            });
+            if started_drag {
+                let _ = SetCapture(hwnd);
+                render_panel();
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -592,6 +793,18 @@ unsafe extern "system" fn panel_wnd_proc(
                 let Some(st) = borrow.as_mut() else {
                     return false;
                 };
+                if let Some(ref d) = st.drag {
+                    let dx_virt = ((x - d.start_mouse_x) / d.scale_px_per_virt).round() as i32;
+                    let dy_virt = ((y - d.start_mouse_y) / d.scale_px_per_virt).round() as i32;
+                    if let Some(w) = st.want.get_mut(&d.key) {
+                        w.pos = Some((d.orig_pos_x + dx_virt, d.orig_pos_y + dy_virt));
+                        if st.last_drag_draw.elapsed().as_millis() >= 14 {
+                            st.last_drag_draw = Instant::now();
+                            return true;
+                        }
+                    }
+                    return false;
+                }
                 let found = st.hits.iter().position(|z| hit_rect(z.rect, x, y));
                 if found != st.hover_idx {
                     st.hover_idx = found;
@@ -607,6 +820,61 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+
+            // Finish canvas drag with magnetic edge-snapping if dragging
+            let was_dragging = ACTIVE_PANEL.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(st) = borrow.as_mut() else {
+                    return false;
+                };
+                let Some(d) = st.drag.take() else {
+                    return false;
+                };
+                let mut active_keys: Vec<DisplayKey> = Vec::new();
+                let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+                let mut dragged_idx = 0usize;
+                let mut primary_idx = 0usize;
+
+                for m in &st.monitors {
+                    let w_mon = st.want.get(&m.key);
+                    let is_on = w_mon.map(|x| x.on).unwrap_or(m.active);
+                    if !is_on {
+                        continue;
+                    }
+                    if m.key == d.key {
+                        dragged_idx = active_keys.len();
+                    }
+                    if st.want_primary.as_ref() == Some(&m.key) || (st.want_primary.is_none() && m.primary) {
+                        primary_idx = active_keys.len();
+                    }
+                    let (rw, rh) = w_mon.and_then(|x| x.res).unwrap_or((m.width, m.height));
+                    let rot = w_mon.and_then(|x| x.rotation).unwrap_or(m.rotation);
+                    let portrait = (rot % 360) == 90 || (rot % 360) == 270;
+                    let (bw, bh) = if portrait {
+                        (rw.min(rh) as i32, rw.max(rh) as i32)
+                    } else {
+                        (rw.max(rh) as i32, rw.min(rh) as i32)
+                    };
+                    let (px, py) = w_mon.and_then(|x| x.pos).unwrap_or((m.pos_x, m.pos_y));
+                    active_keys.push(m.key.clone());
+                    rects.push((px, py, bw.max(640), bh.max(480)));
+                }
+
+                snap_monitor_rects(&mut rects, dragged_idx, primary_idx);
+                for (k, r) in active_keys.into_iter().zip(rects.into_iter()) {
+                    if let Some(w) = st.want.get_mut(&k) {
+                        w.pos = Some((r.0, r.1));
+                    }
+                }
+                true
+            });
+
+            if was_dragging {
+                let _ = ReleaseCapture();
+                render_panel();
+                return LRESULT(0);
+            }
+
             let mut action_to_fire: Option<PanelAction> = None;
             let mut need_rerender = false;
 
@@ -622,6 +890,7 @@ unsafe extern "system" fn panel_wnd_proc(
                     .map(|z| z.target.clone());
                 if let Some(t) = target {
                     match t {
+                        HitTarget::CanvasMonitor(_) => {}
                         HitTarget::ToggleSwitch(key) => {
                             if let Some(w) = st.want.get_mut(&key) {
                                 w.on = !w.on;

@@ -332,6 +332,7 @@ fn toggle_share_mode() {
                     res: Some((share_cfg.width, share_cfg.height)),
                     hz: None,
                     rotation: None,
+                    pos: None,
                 },
             );
             let plan = plan_changes(&monitors, &want, None);
@@ -531,7 +532,7 @@ fn handle_pie_action(action: PieAction) {
                 } else {
                     None
                 };
-                want.insert(m.key.clone(), WantMonitor { on, res, hz: None, rotation: None });
+                want.insert(m.key.clone(), WantMonitor { on, res, hz: None, rotation: None, pos: None });
             }
             let plan = plan_changes(&monitors, &want, None);
             if !plan.valid {
@@ -553,7 +554,7 @@ fn handle_pie_action(action: PieAction) {
             let Ok(monitors) = list_monitors() else { return };
             let mut want = HashMap::new();
             for m in &monitors {
-                want.insert(m.key.clone(), WantMonitor { on: m.active, res: None, hz: None, rotation: None });
+                want.insert(m.key.clone(), WantMonitor { on: m.active, res: None, hz: None, rotation: None, pos: None });
             }
             let plan = plan_changes(&monitors, &want, Some(&key));
             if plan.changed {

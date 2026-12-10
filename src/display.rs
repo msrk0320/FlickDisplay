@@ -73,6 +73,7 @@ pub struct WantMonitor {
     pub res: Option<(u32, u32)>,
     pub hz: Option<u32>,
     pub rotation: Option<u32>,
+    pub pos: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +82,7 @@ pub struct ChangePlan {
     pub disable: Vec<DisplayKey>,
     pub resize: Vec<(DisplayKey, u32, u32)>,
     pub rotate: Vec<(DisplayKey, u32)>,
+    pub reposition: Vec<(DisplayKey, i32, i32)>,
     pub refresh: Vec<(String, u32, u32, u32)>, // (gdi_name, w, h, hz)
     pub new_primary: Option<DisplayKey>,
     pub changed: bool,
@@ -209,6 +211,90 @@ pub fn res_choices(native_w: u32, native_h: u32) -> Vec<(u32, u32)> {
     out
 }
 
+/// Snaps `dragged_idx` flush against the nearest edge of another active monitor (no gaps, no overlaps),
+/// with magnetic alignment to top/bottom/left/right edges, then normalizes so `primary_idx` sits at (0,0).
+pub fn snap_monitor_rects(
+    rects: &mut [(i32, i32, i32, i32)], // (x, y, w, h)
+    dragged_idx: usize,
+    primary_idx: usize,
+) {
+    if rects.len() < 2 || dragged_idx >= rects.len() {
+        return;
+    }
+    let (dx, dy, dw, dh) = rects[dragged_idx];
+    let dcx = dx + dw / 2;
+    let dcy = dy + dh / 2;
+
+    // Pick closest anchor monitor
+    let mut best_anchor = None;
+    let mut best_dist = i64::MAX;
+    for (i, &(ax, ay, aw, ah)) in rects.iter().enumerate() {
+        if i == dragged_idx {
+            continue;
+        }
+        let acx = ax + aw / 2;
+        let acy = ay + ah / 2;
+        let dist = (dcx as i64 - acx as i64).pow(2) + (dcy as i64 - acy as i64).pow(2);
+        if dist < best_dist {
+            best_dist = dist;
+            best_anchor = Some(i);
+        }
+    }
+
+    let Some(ai) = best_anchor else { return };
+    let (ax, ay, aw, ah) = rects[ai];
+
+    // Evaluate 4 candidate flush positions around the anchor: Right, Left, Bottom, Top
+    let snap_align = |val: i32, a_start: i32, a_len: i32, d_len: i32| -> i32 {
+        let tol = 180;
+        if (val - a_start).abs() <= tol {
+            a_start
+        } else if ((val + d_len) - (a_start + a_len)).abs() <= tol {
+            a_start + a_len - d_len
+        } else if ((val + d_len / 2) - (a_start + a_len / 2)).abs() <= tol {
+            a_start + (a_len - d_len) / 2
+        } else {
+            val.clamp(a_start - d_len + 120, a_start + a_len - 120)
+        }
+    };
+
+    let candidates = [
+        (ax + aw, snap_align(dy, ay, ah, dh)), // Right of anchor
+        (ax - dw, snap_align(dy, ay, ah, dh)), // Left of anchor
+        (snap_align(dx, ax, aw, dw), ay + ah), // Below anchor
+        (snap_align(dx, ax, aw, dw), ay - dh), // Above anchor
+    ];
+
+    let overlaps_any = |cx: i32, cy: i32| -> bool {
+        rects.iter().enumerate().any(|(i, &(ox, oy, ow, oh))| {
+            i != dragged_idx && cx < ox + ow && cx + dw > ox && cy < oy + oh && cy + dh > oy
+        })
+    };
+
+    let mut chosen = candidates[0];
+    let mut best_score = i64::MAX;
+    for &(cx, cy) in &candidates {
+        let penalty: i64 = if overlaps_any(cx, cy) { 1_000_000_000 } else { 0 };
+        let dist = (cx as i64 - dx as i64).pow(2) + (cy as i64 - dy as i64).pow(2) + penalty;
+        if dist < best_score {
+            best_score = dist;
+            chosen = (cx, cy);
+        }
+    }
+
+    rects[dragged_idx].0 = chosen.0;
+    rects[dragged_idx].1 = chosen.1;
+
+    // Normalize so primary monitor sits at (0, 0)
+    if primary_idx < rects.len() {
+        let (px, py) = (rects[primary_idx].0, rects[primary_idx].1);
+        for r in rects.iter_mut() {
+            r.0 -= px;
+            r.1 -= py;
+        }
+    }
+}
+
 /// Pure safety planner: computes enable-first / disable-last plan and rejects all-screens-off.
 pub fn plan_changes(
     monitors: &[MonitorInfo],
@@ -219,6 +305,7 @@ pub fn plan_changes(
     let mut disable = Vec::new();
     let mut resize = Vec::new();
     let mut rotate = Vec::new();
+    let mut reposition = Vec::new();
     let mut refresh = Vec::new();
     let mut staying: Vec<&MonitorInfo> = Vec::new();
 
@@ -244,6 +331,11 @@ pub fn plan_changes(
             if let Some(rot) = w.and_then(|x| x.rotation) {
                 if m.active && (rot % 360) != (m.rotation % 360) {
                     rotate.push((m.key.clone(), rot % 360));
+                }
+            }
+            if let Some((px, py)) = w.and_then(|x| x.pos) {
+                if m.active && (px != m.pos_x || py != m.pos_y) {
+                    reposition.push((m.key.clone(), px, py));
                 }
             }
             if let Some(hz) = w.and_then(|x| x.hz) {
@@ -272,6 +364,7 @@ pub fn plan_changes(
         || !disable.is_empty()
         || !resize.is_empty()
         || !rotate.is_empty()
+        || !reposition.is_empty()
         || !refresh.is_empty()
         || new_primary.is_some();
 
@@ -280,6 +373,7 @@ pub fn plan_changes(
         disable,
         resize,
         rotate,
+        reposition,
         refresh,
         new_primary,
         changed,
@@ -727,6 +821,12 @@ pub fn apply_plan(plan: &ChangePlan) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
 
+    // 3b. Apply custom dragged positions (monitor order / arrangement)
+    if !plan.reposition.is_empty() {
+        set_positions(&plan.reposition)?;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
     // 4. Disable unwanted displays last
     if !plan.disable.is_empty() {
         disable_displays(&plan.disable)?;
@@ -864,6 +964,37 @@ pub fn set_resolutions(changes: &[(DisplayKey, u32, u32)]) -> Result<(), String>
     Ok(())
 }
 
+pub fn set_positions(changes: &[(DisplayKey, i32, i32)]) -> Result<(), String> {
+    let (active_paths, mut active_modes) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
+    for (key, px, py) in changes {
+        if let Some(p) = active_paths.iter().find(|p| {
+            p.targetInfo.adapterId.LowPart == key.adapter_low
+                && p.targetInfo.adapterId.HighPart == key.adapter_high
+                && p.targetInfo.id == key.target_id
+        }) {
+            let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            if let Some(m) = active_modes.get_mut(idx) {
+                if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                    unsafe {
+                        m.Anonymous.sourceMode.position = POINTL { x: *px, y: *py };
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        let err = SetDisplayConfig(
+            Some(&active_paths),
+            Some(&active_modes),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
+        );
+        if err != ERROR_SUCCESS.0 as i32 {
+            return Err(format!("Failed to rearrange displays (error {err})"));
+        }
+    }
+    Ok(())
+}
+
 pub fn set_rotations(changes: &[(DisplayKey, u32)]) -> Result<(), String> {
     let (mut active_paths, mut active_modes) = query_ccd(QDC_ONLY_ACTIVE_PATHS)?;
     for (key, target_deg) in changes {
@@ -957,6 +1088,7 @@ pub fn apply_saved_layout(layout: &[SavedMonitorLayout]) -> Result<(), String> {
                     res: Some((s.width, s.height)),
                     hz: None,
                     rotation: Some(s.rotation),
+                    pos: Some((s.pos_x, s.pos_y)),
                 },
             );
         } else {
@@ -967,6 +1099,7 @@ pub fn apply_saved_layout(layout: &[SavedMonitorLayout]) -> Result<(), String> {
                     res: None,
                     hz: None,
                     rotation: None,
+                    pos: None,
                 },
             );
         }
@@ -1084,6 +1217,7 @@ pub fn restore_saved_share_state(saved: &SavedShareState) -> Result<(), String> 
                     res: Some((s.width, s.height)),
                     hz: None,
                     rotation: Some(s.rotation),
+                    pos: Some((s.pos_x, s.pos_y)),
                 },
             );
         } else {
@@ -1094,6 +1228,7 @@ pub fn restore_saved_share_state(saved: &SavedShareState) -> Result<(), String> 
                     res: None,
                     hz: None,
                     rotation: None,
+                    pos: None,
                 },
             );
         }
@@ -1188,18 +1323,18 @@ mod tests {
 
         // No change
         let mut want = HashMap::new();
-        want.insert(m1.key.clone(), WantMonitor { on: true, res: Some((3840, 2160)), hz: Some(60), rotation: Some(0) });
-        want.insert(m2.key.clone(), WantMonitor { on: false, res: Some((1920, 1080)), hz: None, rotation: None });
+        want.insert(m1.key.clone(), WantMonitor { on: true, res: Some((3840, 2160)), hz: Some(60), rotation: Some(0), pos: Some((0, 0)) });
+        want.insert(m2.key.clone(), WantMonitor { on: false, res: Some((1920, 1080)), hz: None, rotation: None, pos: None });
         assert!(!plan_changes(&screens, &want, None).changed);
 
         // Rotate m1 -> 90 degrees detected
-        want.insert(m1.key.clone(), WantMonitor { on: true, res: Some((3840, 2160)), hz: Some(60), rotation: Some(90) });
+        want.insert(m1.key.clone(), WantMonitor { on: true, res: Some((3840, 2160)), hz: Some(60), rotation: Some(90), pos: Some((0, 0)) });
         let pr = plan_changes(&screens, &want, None);
         assert!(pr.changed && pr.rotate == vec![(m1.key.clone(), 90)]);
 
         // Swap: turn m1 off, m2 on -> m2 becomes primary
-        want.insert(m1.key.clone(), WantMonitor { on: false, res: None, hz: None, rotation: None });
-        want.insert(m2.key.clone(), WantMonitor { on: true, res: Some((1920, 1080)), hz: None, rotation: None });
+        want.insert(m1.key.clone(), WantMonitor { on: false, res: None, hz: None, rotation: None, pos: None });
+        want.insert(m2.key.clone(), WantMonitor { on: true, res: Some((1920, 1080)), hz: None, rotation: None, pos: None });
         let p = plan_changes(&screens, &want, None);
         assert!(p.valid);
         assert_eq!(p.enable, vec![m2.key.clone()]);
@@ -1207,8 +1342,14 @@ mod tests {
         assert_eq!(p.new_primary, Some(m2.key.clone()));
 
         // All off -> invalid!
-        want.insert(m2.key.clone(), WantMonitor { on: false, res: None, hz: None, rotation: None });
+        want.insert(m2.key.clone(), WantMonitor { on: false, res: None, hz: None, rotation: None, pos: None });
         assert!(!plan_changes(&screens, &want, None).valid);
+
+        // Snap math: dragging monitor 2 to the left of monitor 1 snaps flush at x = -1920
+        let mut rects = vec![(0, 0, 3840, 2160), (-2100, 40, 1920, 1080)];
+        snap_monitor_rects(&mut rects, 1, 0);
+        assert_eq!(rects[0], (0, 0, 3840, 2160));
+        assert_eq!(rects[1], (-1920, 0, 1920, 1080));
     }
 
     #[test]

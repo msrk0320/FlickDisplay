@@ -21,6 +21,7 @@ A tiny, **zero-dependency** native Rust + Win32 + Direct2D system tray utility t
   - **Tap-and-click / number keys**: tap `Ctrl+Alt+D` quickly, then click a slice or press `1–9` (`Esc` closes).
   - Adaptive dark/light frosted backdrop blur rendered with Direct2D + DirectWrite.
 - **Custom Frosted-Dark Tray Flyout**
+  - **Live Drag-and-Snap Arrangement Canvas**: drag proportionally scaled monitor boxes (`1`, `2`, `3`) left, right, above, or below each other with magnetic edge-snapping — right inside the tray flyout.
   - Toggle any combination of connected displays on or off.
   - Instant **resolution chips** (16:9 & ultrawide-aware), **dynamic refresh rate (`Hz`) chips**, **orientation toggle (`0° / 90° / 180° / 270°`)**, and **★ Main** primary selector.
   - **+ Save Preset** (saves exact monitor **order/positions**, **orientation**, resolution, Hz, DPI scaling, and primary display to the pie menu) and **Sleep Displays** (1-click monitor power-off).
