@@ -23,10 +23,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, MSG,
-    SW_SHOW, ULW_ALPHA, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MSG, SW_SHOW, ULW_ALPHA, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const KEEP_W: f32 = 316.0;
@@ -74,6 +74,7 @@ pub fn show_keep_dialog(timeout_secs: u32) -> bool {
                     style: CS_HREDRAW | CS_VREDRAW,
                     lpfnWndProc: Some(keep_wnd_proc),
                     hInstance: hinst.into(),
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                     lpszClassName: w!("FlickDisplayKeepClass"),
                     ..Default::default()
                 };

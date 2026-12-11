@@ -32,11 +32,11 @@ use windows::Win32::UI::HiDpi::GetDpiForMonitor;
 use windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, KillTimer, RegisterClassW,
-    SetForegroundWindow, SetTimer, ShowWindow, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, SW_SHOW, ULW_ALPHA, WM_ACTIVATE,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, KillTimer, LoadCursorW,
+    RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, IDC_ARROW, SW_SHOW, ULW_ALPHA, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 #[derive(Debug, Clone)]
@@ -137,6 +137,7 @@ pub fn show_pie(
                     style: CS_HREDRAW | CS_VREDRAW,
                     lpfnWndProc: Some(pie_wnd_proc),
                     hInstance: hinst.into(),
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                     lpszClassName: w!("FlickDisplayPieClass"),
                     ..Default::default()
                 };

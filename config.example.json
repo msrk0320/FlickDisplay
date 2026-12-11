@@ -23,5 +23,7 @@
       "patterns": ["*"]
     }
   ],
-  "revert_timeout_secs": 15
+  "revert_timeout_secs": 15,
+  "startup_delay_secs": 30,
+  "tutorial_seen": false
 }

@@ -5,11 +5,13 @@ mod display;
 mod keep_dialog;
 mod panel;
 mod pie;
+mod tutorial;
 
 use config::{
-    config_path, data_dir, hotkey_display_label, is_autostart_enabled, load_or_create_config,
-    load_share_state, parse_hotkey_mods, parse_hotkey_vk, save_config, save_share_state,
-    set_autostart, share_file_path, AppConfig, Preset, SavedMonitorLayout,
+    config_path, data_dir, get_autostart_mode, hotkey_display_label, load_or_create_config,
+    load_share_state, parse_delay_arg, parse_hotkey_mods, parse_hotkey_vk, save_config,
+    save_share_state, set_autostart_mode, share_file_path, AppConfig, AutostartMode, Preset,
+    SavedMonitorLayout,
 };
 use display::{
     apply_plan, apply_saved_layout, capture_raw_snapshot, capture_saved_share_state,
@@ -20,6 +22,7 @@ use display::{
 use keep_dialog::show_keep_dialog;
 use panel::{close_panel, show_panel, PanelAction};
 use pie::{close_pie, show_pie, PieAction, PieItem};
+use tutorial::{close_tutorial, show_tutorial, TutorialAction};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
@@ -45,11 +48,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, HICON, HWND_MESSAGE, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_HOTKEY, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    LoadImageW, MessageBoxW, PeekMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    TrackPopupMenu, TranslateMessage, HICON, HWND_MESSAGE, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, PM_NOREMOVE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WM_APP, WM_COMMAND, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -58,12 +61,18 @@ const HOTKEY_ID: i32 = 1;
 const CMD_OPEN_PANEL: usize = 1001;
 const CMD_OPEN_PIE: usize = 1002;
 const CMD_TOGGLE_SHARE: usize = 1003;
-const CMD_AUTOSTART: usize = 1004;
+const CMD_AUTOSTART_OFF: usize = 1004;
 const CMD_OPEN_CONFIG: usize = 1005;
 const CMD_RELOAD_CONFIG: usize = 1006;
+const CMD_EXIT: usize = 1007;
 const CMD_SLEEP_DISPLAYS: usize = 1008;
 const CMD_OPEN_DATA_DIR: usize = 1009;
-const CMD_EXIT: usize = 1007;
+const CMD_AUTOSTART_IMMEDIATE: usize = 1010;
+const CMD_AUTOSTART_DELAY_15: usize = 1011;
+const CMD_AUTOSTART_DELAY_30: usize = 1012;
+const CMD_AUTOSTART_DELAY_60: usize = 1013;
+const CMD_AUTOSTART_DELAY_CUSTOM: usize = 1014;
+const CMD_SHOW_TUTORIAL: usize = 1015;
 
 struct AppState {
     hwnd: HWND,
@@ -622,11 +631,84 @@ fn register_configured_hotkey(hwnd: HWND, cfg: &AppConfig) -> bool {
     }
 }
 
+fn apply_autostart_mode(mode: AutostartMode) {
+    if let Err(e) = set_autostart_mode(mode) {
+        show_msg(&e, true);
+        return;
+    }
+    if let AutostartMode::Delayed(secs) = mode {
+        APP.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                if st.cfg.startup_delay_secs != secs {
+                    st.cfg.startup_delay_secs = secs;
+                    let _ = save_config(&st.cfg);
+                }
+            }
+        });
+    }
+}
+
+fn mark_tutorial_seen() {
+    APP.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            if !st.cfg.tutorial_seen {
+                st.cfg.tutorial_seen = true;
+                let _ = save_config(&st.cfg);
+            }
+        }
+    });
+}
+
+fn open_tutorial_window() {
+    close_pie();
+    close_panel();
+    let (hk_label, delay_secs) = APP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|s| (hotkey_display_label(&s.cfg.hotkey), s.cfg.startup_delay_secs))
+            .unwrap_or_else(|| ("Ctrl+Alt+D".into(), 30))
+    });
+    let autostart_mode = get_autostart_mode();
+    let _ = show_tutorial(
+        hk_label,
+        autostart_mode,
+        delay_secs,
+        Box::new(|act| match act {
+            TutorialAction::SetAutostart(mode) => apply_autostart_mode(mode),
+            TutorialAction::OpenPanel => {
+                mark_tutorial_seen();
+                open_flyout_panel();
+            }
+            TutorialAction::Closed => {
+                mark_tutorial_seen();
+                trim_working_set();
+            }
+        }),
+    );
+}
+
+fn custom_delay_secs_for_menu(mode: AutostartMode) -> Option<u32> {
+    let cfg_delay = APP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|s| s.cfg.startup_delay_secs)
+            .unwrap_or(30)
+    });
+    let candidate = match mode {
+        AutostartMode::Delayed(n) if n != 15 && n != 30 && n != 60 => Some(n),
+        _ if cfg_delay > 0 && cfg_delay != 15 && cfg_delay != 30 && cfg_delay != 60 => {
+            Some(cfg_delay)
+        }
+        _ => None,
+    };
+    candidate
+}
+
 fn show_tray_context_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let sharing = share_file_path().exists();
-        let autostart = is_autostart_enabled();
+        let mode = get_autostart_mode();
 
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_PANEL, w!("Open Panel"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_PIE, w!("Open Pie Menu"));
@@ -634,12 +716,89 @@ fn show_tray_context_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_SHARE, share_txt);
         let _ = AppendMenuW(menu, MF_STRING, CMD_SLEEP_DISPLAYS, w!("Sleep Displays"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },
-            CMD_AUTOSTART,
-            w!("Start with Windows"),
-        );
+
+        if let Ok(startup_menu) = CreatePopupMenu() {
+            let _ = AppendMenuW(
+                startup_menu,
+                MF_STRING | if mode == AutostartMode::Off { MF_CHECKED } else { MF_UNCHECKED },
+                CMD_AUTOSTART_OFF,
+                w!("Off"),
+            );
+            let _ = AppendMenuW(
+                startup_menu,
+                MF_STRING
+                    | if mode == AutostartMode::Immediate {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+                CMD_AUTOSTART_IMMEDIATE,
+                w!("Immediate"),
+            );
+            let _ = AppendMenuW(startup_menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                startup_menu,
+                MF_STRING
+                    | if mode == AutostartMode::Delayed(15) {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+                CMD_AUTOSTART_DELAY_15,
+                w!("Delayed (15s)"),
+            );
+            let _ = AppendMenuW(
+                startup_menu,
+                MF_STRING
+                    | if mode == AutostartMode::Delayed(30) {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+                CMD_AUTOSTART_DELAY_30,
+                w!("Delayed (30s)"),
+            );
+            let _ = AppendMenuW(
+                startup_menu,
+                MF_STRING
+                    | if mode == AutostartMode::Delayed(60) {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+                CMD_AUTOSTART_DELAY_60,
+                w!("Delayed (60s)"),
+            );
+            if let Some(custom) = custom_delay_secs_for_menu(mode) {
+                let label = to_wide(&format!("Delayed ({custom}s)"));
+                let _ = AppendMenuW(
+                    startup_menu,
+                    MF_STRING
+                        | if mode == AutostartMode::Delayed(custom) {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        },
+                    CMD_AUTOSTART_DELAY_CUSTOM,
+                    PCWSTR(label.as_ptr()),
+                );
+            }
+
+            let parent_label = match mode {
+                AutostartMode::Off => "Start with Windows".to_string(),
+                AutostartMode::Immediate => "Start with Windows (Immediate)".to_string(),
+                AutostartMode::Delayed(secs) => format!("Start with Windows (Delayed {secs}s)"),
+            };
+            let parent_w = to_wide(&parent_label);
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                startup_menu.0 as usize,
+                PCWSTR(parent_w.as_ptr()),
+            );
+        }
+
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_TUTORIAL, w!("Quick Guide / Tutorial"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, w!("Edit config.json"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_DATA_DIR, w!("Open Data Folder"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD_CONFIG, w!("Reload Config"));
@@ -681,12 +840,16 @@ unsafe extern "system" fn main_wnd_proc(
                 CMD_OPEN_PIE => open_pie_menu(false),
                 CMD_TOGGLE_SHARE => toggle_share_mode(),
                 CMD_SLEEP_DISPLAYS => sleep_monitors(),
-                CMD_AUTOSTART => {
-                    let next = !is_autostart_enabled();
-                    if let Err(e) = set_autostart(next) {
-                        show_msg(&e, true);
-                    }
+                CMD_AUTOSTART_OFF => apply_autostart_mode(AutostartMode::Off),
+                CMD_AUTOSTART_IMMEDIATE => apply_autostart_mode(AutostartMode::Immediate),
+                CMD_AUTOSTART_DELAY_15 => apply_autostart_mode(AutostartMode::Delayed(15)),
+                CMD_AUTOSTART_DELAY_30 => apply_autostart_mode(AutostartMode::Delayed(30)),
+                CMD_AUTOSTART_DELAY_60 => apply_autostart_mode(AutostartMode::Delayed(60)),
+                CMD_AUTOSTART_DELAY_CUSTOM => {
+                    let secs = custom_delay_secs_for_menu(get_autostart_mode()).unwrap_or(30);
+                    apply_autostart_mode(AutostartMode::Delayed(secs));
                 }
+                CMD_SHOW_TUTORIAL => open_tutorial_window(),
                 CMD_OPEN_CONFIG => {
                     let p = to_wide(&config_path().display().to_string());
                     let _ = ShellExecuteW(None, w!("open"), PCWSTR(p.as_ptr()), None, None, SW_SHOWNORMAL);
@@ -709,6 +872,7 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
                 CMD_EXIT => {
+                    close_tutorial();
                     close_pie();
                     close_panel();
                     PostQuitMessage(0);
@@ -738,6 +902,20 @@ fn current_working_set_kb() -> usize {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let bench_idle = args.iter().any(|a| a == "--bench-idle");
+    let force_tutorial = args
+        .iter()
+        .any(|a| a == "--show-tutorial" || a == "--tutorial");
+
+    if !bench_idle {
+        if let Some(delay_secs) = parse_delay_arg(&args) {
+            // Touch the message queue once so Windows immediately clears the AppStarting busy cursor
+            unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(delay_secs as u64));
+        }
+    }
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -803,6 +981,8 @@ fn main() {
             register_configured_hotkey(hwnd, &cfg)
         };
 
+        let show_first_run = force_tutorial || !cfg.tutorial_seen;
+
         APP.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
                 hwnd,
@@ -832,6 +1012,10 @@ fn main() {
                 "FlickDisplay started, but its hotkey is already used by another app.\nChange it in config.json and click Reload Config.",
                 false,
             );
+        }
+
+        if show_first_run {
+            open_tutorial_window();
         }
 
         let mut msg = MSG::default();

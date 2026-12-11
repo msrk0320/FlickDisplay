@@ -38,14 +38,15 @@
   - Never allows disabling all displays.
   - Always enables newly selected monitors *before* disabling old ones.
   - Automatic **15-second "Keep these display settings?"** countdown that reverts your exact layout, positions, orientation & DPI scaling on timeout, `Esc`, or error.
-- **Start with Windows** toggle built right into the tray right-click menu.
+- **Start with Windows (Immediate or Delayed)** submenu built right into the tray right-click menu (`Off`, `Immediate`, `Delayed 15s / 30s / 60s`, or custom `startup_delay_secs`).
+- **First-Run Quick Guide / Tutorial** shown automatically on first launch (and re-openable anytime from the tray menu or `--show-tutorial`).
 
 ## Quick Start
 
 1. Download `flickdisplay.exe` from [**Releases**](https://github.com/msrk0320/FlickDisplay/releases/latest) (or build from source below).
 2. Run `flickdisplay.exe` — it appears silently in your system tray (no console window).
 3. Press **`Ctrl+Alt+D`** for the radial pie menu, or **left-click** the tray icon for the full flyout & arrangement canvas.
-4. Right-click the tray icon for **Start with Windows**, **Edit config.json**, **Open Data Folder**, **Reload Config**, and **Sleep Displays**.
+4. Right-click the tray icon for **Start with Windows** (Immediate or Delayed), **Quick Guide / Tutorial**, **Edit config.json**, **Open Data Folder**, **Reload Config**, and **Sleep Displays**.
 
 ## Configuration & Where Data Is Saved (`config.json`)
 
@@ -56,6 +57,8 @@ See [`config.example.json`](config.example.json):
 - `hotkey`: Customize `modifiers` (`"ctrl"`, `"alt"`, `"shift"`, `"win"`) and `key` (e.g. `"D"`).
 - `share`: Set `target_pattern` (`"PRIMARY"` or a wildcard like `"BenQ*"`), `width`, `height`, and `scale_percent`.
 - `presets`: Add or rename pie slices using monitor name wildcards, or click **+ Save Preset** in the flyout to store each active monitor's exact `pos_x`/`pos_y` arrangement, `rotation` (`0/90/180/270`), resolution, `refresh_hz`, `scale_percent`, and `primary` flag.
+- `startup_delay_secs`: Default delay (in seconds, default `30`) used when **Start with Windows (Delayed)** is enabled (`flickdisplay.exe --delay <secs>`).
+- `tutorial_seen`: Set to `true` automatically once the first-run Quick Guide has been closed (set back to `false` or run `--show-tutorial` to view it again).
 
 ## Changelog
 
