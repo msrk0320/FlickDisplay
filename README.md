@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <code>488 KB single .exe</code> · <code>&lt; 4 MB idle RAM</code> · <code>0 dependencies</code> · <code>Pure Rust + Win32 + Direct2D</code>
+  <code>516 KB single .exe</code> · <code>&lt; 4 MB idle RAM</code> · <code>0 dependencies</code> · <code>Pure Rust + Win32 + Direct2D</code>
 </p>
 
 ---
@@ -18,7 +18,7 @@
 
 - **`Win + P` breaks on 3+ monitors** — you can't toggle monitors `1 + 3` without `2`, or quickly switch a drawing pen display (Huion / Wacom) on and off.
 - **4K & ultrawide screens ruin screen sharing** — viewers on 14" laptops squint at tiny text. FlickDisplay gives you a 1-click reversible **Share Mode** that saves your exact pre-share topology, orientation, and DPI scaling to disk (surviving reboots) and restores everything in one click.
-- **Built like a real native utility** — **488 KB** single standalone `.exe` (with embedded multi-size `16–256 px` liquid-glass icon, no PowerShell, no `.NET` runtime, no `WebView2`, no Electron), idling at **< 4 MB RAM** with zero background polling.
+- **Built like a real native utility** — **516 KB** single standalone `.exe` (with embedded multi-size `16–256 px` liquid-glass icon, no PowerShell, no `.NET` runtime, no `WebView2`, no Electron), idling at **< 4 MB RAM** with zero background polling.
 
 ## Features
 
@@ -62,6 +62,7 @@ See [`config.example.json`](config.example.json):
 
 ## Changelog
 
+- **v0.4.0** — Delayed Windows startup (`Start with Windows` submenu: Off / Immediate / Delayed 15s, 30s, 60s, or custom `--delay <secs>`); interactive 4-step Direct2D first-run Quick Guide / Tutorial; fixed stuck loading mouse cursor across all UI windows.
 - **v0.3.0** — Live 60fps drag-and-snap monitor arrangement canvas inside the tray flyout; cached refresh-rate & DirectWrite rendering.
 - **v0.2.0** — Exact monitor order/position & orientation (`0°/90°/180°/270°`) saving/restoring in presets & Share Mode; 1-click Rotate button; portable-first + `%APPDATA%\FlickDisplay` fallback + `Open Data Folder`; embedded multi-size liquid-glass app icon.
 - **v0.1.0** — Initial native Rust + Win32 + Direct2D release: frosted-glass radial pie menu, 1-click Share Mode, resolution & Hz chips, Sleep Displays, 15s auto-revert safety.
